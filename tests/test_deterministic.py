@@ -1,0 +1,85 @@
+"""
+Layer 1: deterministic tests — no API calls, no env vars required.
+Tests that the schema, config, and prompt-building logic are correct.
+"""
+import json
+import pytest
+
+from config import JOB_SCHEMA, SENIORITY_COLOR, REMOTE_ICON, MODEL, SYSTEM_PROMPT
+
+
+REQUIRED_FIELDS = [
+    "role", "company", "location", "seniority", "remote_policy",
+    "required_skills", "nice_to_have_skills", "summary",
+]
+
+VALID_SENIORITY = ["Entry", "Mid", "Senior", "Lead", "Principal", "Executive"]
+VALID_REMOTE = ["Remote", "Hybrid", "Onsite", "Unspecified"]
+
+
+# --- Schema structure ---
+
+def test_schema_has_required_fields():
+    for field in REQUIRED_FIELDS:
+        assert field in JOB_SCHEMA["properties"], f"Schema missing field: {field}"
+
+def test_schema_required_list_matches():
+    for field in REQUIRED_FIELDS:
+        assert field in JOB_SCHEMA["required"], f"'{field}' not in schema required list"
+
+def test_seniority_enum_complete():
+    enum = JOB_SCHEMA["properties"]["seniority"]["enum"]
+    for level in VALID_SENIORITY:
+        assert level in enum, f"Seniority level '{level}' missing from schema enum"
+
+def test_remote_policy_enum_complete():
+    enum = JOB_SCHEMA["properties"]["remote_policy"]["enum"]
+    for policy in VALID_REMOTE:
+        assert policy in enum, f"Remote policy '{policy}' missing from schema enum"
+
+def test_required_skills_is_array():
+    assert JOB_SCHEMA["properties"]["required_skills"]["type"] == "array"
+
+def test_nice_to_have_skills_is_array():
+    assert JOB_SCHEMA["properties"]["nice_to_have_skills"]["type"] == "array"
+
+
+# --- Config sanity ---
+
+def test_seniority_color_covers_all_levels():
+    for level in VALID_SENIORITY:
+        assert level in SENIORITY_COLOR, f"SENIORITY_COLOR missing '{level}'"
+
+def test_remote_icon_covers_all_policies():
+    for policy in VALID_REMOTE:
+        assert policy in REMOTE_ICON, f"REMOTE_ICON missing '{policy}'"
+
+def test_model_name_set():
+    assert MODEL and isinstance(MODEL, str)
+
+def test_system_prompt_set():
+    assert SYSTEM_PROMPT and len(SYSTEM_PROMPT) > 20
+
+
+# --- Output validation helpers (pure logic) ---
+
+def test_valid_json_roundtrip():
+    sample = {
+        "role": "Senior PM",
+        "company": "Acme",
+        "location": "Remote",
+        "salary_range": "$150k–$180k",
+        "seniority": "Senior",
+        "remote_policy": "Remote",
+        "required_skills": ["Roadmapping", "SQL"],
+        "nice_to_have_skills": ["Python"],
+        "summary": "A senior PM role focused on growth.",
+    }
+    assert json.loads(json.dumps(sample)) == sample
+
+def test_missing_salary_field_allowed():
+    # salary_range is NOT in required list — ensure schema agrees
+    assert "salary_range" not in JOB_SCHEMA["required"]
+
+def test_schema_type_is_object():
+    assert JOB_SCHEMA["type"] == "object"
