@@ -51,17 +51,28 @@ def extract_pdf_text(file_bytes: bytes) -> str:
     return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 
-def call_gemini(contents, schema, system):
-    result = client.models.generate_content(
-        model=MODEL,
-        contents=contents,
-        config={
-            "system_instruction": system,
-            "response_mime_type": "application/json",
-            "response_schema": schema,
-        },
-    )
-    return json.loads(result.text)
+def call_gemini(contents, schema, system, retries=4):
+    from google.genai.errors import ServerError, ClientError
+    import time
+    for attempt in range(retries):
+        try:
+            result = client.models.generate_content(
+                model=MODEL,
+                contents=contents,
+                config={
+                    "system_instruction": system,
+                    "response_mime_type": "application/json",
+                    "response_schema": schema,
+                },
+            )
+            return json.loads(result.text)
+        except (ServerError, ClientError) as e:
+            code = str(e)
+            if attempt < retries - 1 and ("503" in code or "429" in code):
+                delay = 10 if "429" in code else 5 * (attempt + 1)
+                time.sleep(delay)
+            else:
+                raise
 
 
 def run_ats_pipeline(job_data: dict, resume_text: str) -> dict:
