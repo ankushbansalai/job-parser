@@ -61,3 +61,70 @@ REMOTE_ICON = {
     "Onsite": "🏢",
     "Unspecified": "❓",
 }
+
+ATS_SYSTEM_PROMPT = (
+    "You are a senior technical recruiter and career coach. "
+    "Compare the candidate's resume against the job requirements and score the fit. "
+    "Be honest and specific — a 90+ score means the candidate is an exceptional match. "
+    "Base scores on evidence in the resume, not assumptions."
+)
+
+ATS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "overall_score": {
+            "type": "integer",
+            "description": "Overall fit score 0–100",
+        },
+        "verdict": {
+            "type": "string",
+            "enum": ["Strong match", "Good match", "Partial match", "Weak match"],
+        },
+        "skills_score": {
+            "type": "integer",
+            "description": "Skills fit score 0–100",
+        },
+        "matched_skills": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Required skills the candidate clearly has",
+        },
+        "missing_skills": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Required skills absent from the resume",
+        },
+        "experience_score": {
+            "type": "integer",
+            "description": "Experience level fit score 0–100",
+        },
+        "experience_summary": {
+            "type": "string",
+            "description": "One sentence on how well experience level matches",
+        },
+        "keyword_gaps": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Important keywords from the job not present in the resume",
+        },
+        "strengths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "2–4 specific reasons the candidate is a strong fit",
+        },
+        "gaps": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "2–4 specific gaps or weaknesses relative to this role",
+        },
+        "recommendation": {
+            "type": "string",
+            "description": "2–3 sentence actionable advice: apply, tailor first, or skip — and what to highlight",
+        },
+    },
+    "required": [
+        "overall_score", "verdict", "skills_score", "matched_skills",
+        "missing_skills", "experience_score", "experience_summary",
+        "keyword_gaps", "strengths", "gaps", "recommendation",
+    ],
+}
