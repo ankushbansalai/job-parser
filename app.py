@@ -35,7 +35,7 @@ def fetch_from_url(url: str) -> str:
     return resp.text
 
 
-def render_results(data: dict, source_url: str | None = None):
+def render_results(data: dict, source_url=None):
     if source_url:
         st.caption(f"Fetched from: {source_url}")
 
