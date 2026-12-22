@@ -9,9 +9,8 @@ import pytest
 from google import genai
 from google.api_core.exceptions import ServerError
 
-from config import MODEL, SYSTEM_PROMPT, JOB_SCHEMA, VALID_SENIORITY, VALID_REMOTE
+from config import MODEL, SYSTEM_PROMPT, JOB_SCHEMA
 
-# Reuse the valid enum lists from config
 VALID_SENIORITY = ["Entry", "Mid", "Senior", "Lead", "Principal", "Executive"]
 VALID_REMOTE = ["Remote", "Hybrid", "Onsite", "Unspecified"]
 
