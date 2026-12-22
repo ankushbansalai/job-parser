@@ -1,13 +1,15 @@
 """
 Layer 2+3: structural and LLM-as-judge quality tests.
 Requires GEMINI_API_KEY env var.
+
+API calls are cached per fixture (3 total) to stay within free-tier rate limits.
 """
 import json
 import os
 import time
 import pytest
 from google import genai
-from google.genai.errors import ServerError
+from google.genai.errors import ServerError, ClientError
 
 from config import MODEL, SYSTEM_PROMPT, JOB_SCHEMA
 
@@ -20,7 +22,6 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-# --- Fixtures: realistic job postings ---
 FIXTURES = [
     {
         "id": "pm_remote",
@@ -65,7 +66,7 @@ FIXTURES = [
             - gRPC and Protocol Buffers
             - Kafka or similar event streaming
         """,
-        "expect_seniority": "Lead",  # Staff = Lead level
+        "expect_seniority": "Lead",
         "expect_remote": "Onsite",
         "must_contain_skills": ["Go", "Java"],
     },
@@ -90,8 +91,12 @@ FIXTURES = [
     },
 ]
 
+# Module-level cache: fixture_id -> parsed result dict
+# Populated lazily on first access; each fixture calls the API exactly once.
+_cache: dict[str, dict] = {}
 
-def _generate_with_retry(contents, config=None, retries=3):
+
+def _generate_with_retry(contents, config=None, retries=4):
     for attempt in range(retries):
         try:
             result = client.models.generate_content(
@@ -100,73 +105,80 @@ def _generate_with_retry(contents, config=None, retries=3):
                 config=config or {},
             )
             return result.text.strip()
-        except ServerError as e:
-            if attempt < retries - 1 and "503" in str(e):
-                time.sleep(5 * (attempt + 1))
+        except (ServerError, ClientError) as e:
+            code = str(e)
+            is_retryable = "503" in code or "429" in code
+            if attempt < retries - 1 and is_retryable:
+                # 429: wait the suggested ~8s + buffer; 503: exponential
+                delay = 10 if "429" in code else 5 * (attempt + 1)
+                time.sleep(delay)
             else:
                 raise
 
 
-def parse_job(posting):
-    raw = _generate_with_retry(
-        f"Job posting:\n\n{posting.strip()}",
-        config={
-            "system_instruction": SYSTEM_PROMPT,
-            "response_mime_type": "application/json",
-            "response_schema": JOB_SCHEMA,
-        },
-    )
-    return json.loads(raw)
+def get_parsed(fixture: dict) -> dict:
+    fid = fixture["id"]
+    if fid not in _cache:
+        if _cache:
+            time.sleep(5)  # small buffer between fixture calls
+        raw = _generate_with_retry(
+            f"Job posting:\n\n{fixture['posting'].strip()}",
+            config={
+                "system_instruction": SYSTEM_PROMPT,
+                "response_mime_type": "application/json",
+                "response_schema": JOB_SCHEMA,
+            },
+        )
+        _cache[fid] = json.loads(raw)
+    return _cache[fid]
 
 
-# --- Layer 2: Structural tests ---
+# --- Layer 2: Structural tests (all read from cache — 3 API calls total) ---
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_output_is_valid_json(fixture):
-    result = parse_job(fixture["posting"])
-    assert isinstance(result, dict)
+    assert isinstance(get_parsed(fixture), dict)
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_required_fields_present(fixture):
-    result = parse_job(fixture["posting"])
+    result = get_parsed(fixture)
     for field in ["role", "company", "location", "seniority", "remote_policy",
                   "required_skills", "nice_to_have_skills", "summary"]:
         assert field in result, f"Missing field: {field}"
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_seniority_is_valid_enum(fixture):
-    result = parse_job(fixture["posting"])
+    result = get_parsed(fixture)
     assert result["seniority"] in VALID_SENIORITY, (
         f"Invalid seniority '{result['seniority']}'"
     )
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_remote_policy_is_valid_enum(fixture):
-    result = parse_job(fixture["posting"])
-    assert result["remote_policy"] in VALID_REMOTE
+    assert get_parsed(fixture)["remote_policy"] in VALID_REMOTE
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_required_skills_is_list(fixture):
-    result = parse_job(fixture["posting"])
+    result = get_parsed(fixture)
     assert isinstance(result["required_skills"], list)
     assert len(result["required_skills"]) > 0, "required_skills should not be empty"
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_summary_is_non_empty_string(fixture):
-    result = parse_job(fixture["posting"])
+    result = get_parsed(fixture)
     assert isinstance(result["summary"], str)
     assert len(result["summary"]) > 20
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_remote_policy_matches_expected(fixture):
-    result = parse_job(fixture["posting"])
+    result = get_parsed(fixture)
     assert result["remote_policy"] == fixture["expect_remote"], (
         f"Expected {fixture['expect_remote']}, got {result['remote_policy']}"
     )
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=[f["id"] for f in FIXTURES])
 def test_key_skills_extracted(fixture):
-    result = parse_job(fixture["posting"])
+    result = get_parsed(fixture)
     all_skills = [s.lower() for s in result["required_skills"] + result["nice_to_have_skills"]]
     for skill in fixture["must_contain_skills"]:
         assert any(skill.lower() in s for s in all_skills), (
