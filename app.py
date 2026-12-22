@@ -12,12 +12,14 @@ except ImportError:
 from config import (
     MODEL, SYSTEM_PROMPT, JOB_SCHEMA,
     SENIORITY_COLOR, REMOTE_ICON,
+    NORMALIZE_SYSTEM_PROMPT, NORMALIZE_SCHEMA,
+    ENRICH_SYSTEM_PROMPT, ENRICH_SCHEMA,
     ATS_SYSTEM_PROMPT, ATS_SCHEMA,
 )
 
 st.set_page_config(page_title="Job Parser + ATS", page_icon="🔍")
 st.title("🔍 Job Parser + ATS Scorer")
-st.caption("Parse any job posting, then score your resume against it.")
+st.caption("Parse any job posting, then score your resume against it — Workday-level matching.")
 
 with st.sidebar:
     st.header("Configuration")
@@ -62,6 +64,38 @@ def call_gemini(contents, schema, system):
     return json.loads(result.text)
 
 
+def run_ats_pipeline(job_data: dict, resume_text: str) -> dict:
+    """3-call Workday-style pipeline: normalize → enrich → score."""
+
+    job_skills = job_data["required_skills"] + job_data.get("nice_to_have_skills", [])
+
+    # Call 1: normalize skills and find adjacent matches
+    norm = call_gemini(
+        f"Job skills:\n{json.dumps(job_skills)}\n\nResume:\n{resume_text}",
+        NORMALIZE_SCHEMA,
+        NORMALIZE_SYSTEM_PROMPT,
+    )
+
+    # Call 2: enrich resume with recency, work history, inferred skills
+    enriched = call_gemini(
+        f"Resume:\n{resume_text}",
+        ENRICH_SCHEMA,
+        ENRICH_SYSTEM_PROMPT,
+    )
+
+    # Call 3: score using all enriched context
+    scoring_input = (
+        f"Job requirements:\n{json.dumps(job_data, indent=2)}\n\n"
+        f"Normalized skills analysis:\n{json.dumps(norm, indent=2)}\n\n"
+        f"Enriched candidate profile:\n{json.dumps(enriched, indent=2)}"
+    )
+    ats = call_gemini(scoring_input, ATS_SCHEMA, ATS_SYSTEM_PROMPT)
+
+    # Attach enriched profile so the UI can show work history
+    ats["_enriched"] = enriched
+    return ats
+
+
 def render_job(data: dict, source_url=None):
     if source_url:
         st.caption(f"Fetched from: {source_url}")
@@ -101,57 +135,103 @@ def render_job(data: dict, source_url=None):
     )
 
 
+def score_badge(score: int) -> str:
+    if score >= 75:
+        return f":green[{score}]"
+    elif score >= 50:
+        return f":orange[{score}]"
+    return f":red[{score}]"
+
+
 def render_ats(ats: dict):
     score = ats["overall_score"]
     verdict = ats["verdict"]
-    color = (
-        "green" if score >= 75
-        else "orange" if score >= 50
-        else "red"
-    )
+    enriched = ats.get("_enriched", {})
 
-    st.markdown(f"### ATS Score: :{color}[{score}/100 — {verdict}]")
+    # Header
+    color = "green" if score >= 75 else "orange" if score >= 50 else "red"
+    st.markdown(f"## ATS Score: :{color}[{score}/100] — {verdict}")
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.metric("Skills fit", f"{ats['skills_score']}/100")
-    with c2:
-        st.metric("Experience fit", f"{ats['experience_score']}/100")
+    # Score breakdown
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Skills fit", f"{ats['skills_score']}/100")
+    c2.metric("Experience fit", f"{ats['experience_score']}/100")
+    c3.metric("Seniority fit", f"{ats['seniority_score']}/100")
 
-    st.caption(ats["experience_summary"])
+    st.caption(f"**Experience:** {ats['experience_summary']}")
+    st.caption(f"**Seniority:** {ats['seniority_analysis']}")
+
     st.markdown("---")
 
-    col_match, col_miss = st.columns(2)
-    with col_match:
-        st.markdown("**Matched skills**")
-        for s in ats["matched_skills"]:
-            st.markdown(f"✅ {s}")
-        if not ats["matched_skills"]:
-            st.caption("None found")
-    with col_miss:
-        st.markdown("**Missing skills**")
-        for s in ats["missing_skills"]:
-            st.markdown(f"❌ {s}")
-        if not ats["missing_skills"]:
-            st.caption("None — great coverage!")
+    # Matched skills with match type + recency + evidence
+    st.markdown("### Skills breakdown")
+    matched = ats.get("matched_skills", [])
+    if matched:
+        match_icons = {"exact": "✅", "adjacent": "🔶", "inferred": "💡"}
+        recency_icons = {"current": "🟢", "recent": "🟡", "stale": "🔴"}
+        for m in matched:
+            icon = match_icons.get(m["match_type"], "✅")
+            rec = recency_icons.get(m["recency"], "")
+            st.markdown(
+                f"{icon} **{m['skill']}** {rec} `{m['match_type']}` — _{m['evidence']}_"
+            )
 
-    if ats["keyword_gaps"]:
-        st.markdown("**Keyword gaps** _(add these to your resume/cover letter)_")
-        st.markdown(", ".join(f"`{k}`" for k in ats["keyword_gaps"]))
+    missing = ats.get("missing_skills", [])
+    stale = ats.get("stale_skills", [])
+    if missing or stale:
+        col_miss, col_stale = st.columns(2)
+        with col_miss:
+            if missing:
+                st.markdown("**Missing (required)**")
+                for s in missing:
+                    st.markdown(f"❌ {s}")
+        with col_stale:
+            if stale:
+                st.markdown("**Stale skills (5+ yrs ago)**")
+                for s in stale:
+                    st.markdown(f"⚠️ {s}")
 
+    # Keyword gaps
+    if ats.get("keyword_gaps"):
+        st.markdown("---")
+        st.markdown("### Keyword gaps _(add these to your resume)_")
+        st.markdown(" ".join(f"`{k}`" for k in ats["keyword_gaps"]))
+
+    # Strengths & gaps
     st.markdown("---")
     col_str, col_gap = st.columns(2)
     with col_str:
-        st.markdown("**Strengths**")
-        for s in ats["strengths"]:
+        st.markdown("### Strengths")
+        for s in ats.get("strengths", []):
             st.markdown(f"- {s}")
     with col_gap:
-        st.markdown("**Gaps**")
-        for g in ats["gaps"]:
+        st.markdown("### Gaps")
+        for g in ats.get("gaps", []):
             st.markdown(f"- {g}")
 
+    # Cover letter hints
+    if ats.get("cover_letter_hints"):
+        st.markdown("---")
+        st.markdown("### Cover letter — lead with these")
+        for i, hint in enumerate(ats["cover_letter_hints"], 1):
+            st.markdown(f"**{i}.** {hint}")
+
+    # Recommendation
     st.markdown("---")
     st.info(f"**Recommendation:** {ats['recommendation']}")
+
+    # Parsed work history
+    if enriched.get("work_history"):
+        st.markdown("---")
+        with st.expander("Parsed work history"):
+            for role in enriched["work_history"]:
+                end = role.get("end_year") or "Present"
+                st.markdown(
+                    f"**{role['title']}** at {role['company']} "
+                    f"({role['start_year']}–{end})"
+                )
+                if role.get("skills_used"):
+                    st.caption(", ".join(role["skills_used"]))
 
     with st.expander("Raw ATS JSON"):
         st.json(ats)
@@ -180,7 +260,7 @@ if st.button("Parse job", type="primary", disabled=not ready):
             try:
                 posting_text = fetch_from_url(url_input.strip())
             except requests.exceptions.HTTPError as e:
-                st.error(f"Could not fetch the page ({e}). Try pasting the text directly.")
+                st.error(f"Could not fetch ({e}). Try pasting the text directly.")
                 st.stop()
             except requests.exceptions.RequestException as e:
                 st.error(f"Network error: {e}")
@@ -197,7 +277,7 @@ if st.button("Parse job", type="primary", disabled=not ready):
 
     st.session_state["job_data"] = job_data
     st.session_state["source_url"] = source_url
-    st.session_state["ats_result"] = None  # reset any prior ATS score
+    st.session_state["ats_result"] = None
 
 if "job_data" in st.session_state:
     render_job(st.session_state["job_data"], st.session_state.get("source_url"))
@@ -222,14 +302,42 @@ if "job_data" in st.session_state:
             resume_text = pasted.strip()
 
     if st.button("Score my resume", type="primary", disabled=not resume_text):
-        job = st.session_state["job_data"]
-        prompt = (
-            f"Job requirements:\n{json.dumps(job, indent=2)}\n\n"
-            f"Candidate resume:\n{resume_text}"
-        )
-        with st.spinner("Scoring your fit..."):
-            ats = call_gemini(prompt, ATS_SCHEMA, ATS_SYSTEM_PROMPT)
-        st.session_state["ats_result"] = ats
+        progress = st.empty()
+        progress.info("Step 1/3 — Normalizing and mapping skills...")
+        try:
+            ats = run_ats_pipeline.__wrapped__ if hasattr(run_ats_pipeline, "__wrapped__") else None
+            # Run with progress updates
+            job = st.session_state["job_data"]
+            job_skills = job["required_skills"] + job.get("nice_to_have_skills", [])
+
+            norm = call_gemini(
+                f"Job skills:\n{json.dumps(job_skills)}\n\nResume:\n{resume_text}",
+                NORMALIZE_SCHEMA,
+                NORMALIZE_SYSTEM_PROMPT,
+            )
+
+            progress.info("Step 2/3 — Extracting work history and skill recency...")
+            enriched = call_gemini(
+                f"Resume:\n{resume_text}",
+                ENRICH_SCHEMA,
+                ENRICH_SYSTEM_PROMPT,
+            )
+
+            progress.info("Step 3/3 — Scoring fit across all dimensions...")
+            scoring_input = (
+                f"Job requirements:\n{json.dumps(job, indent=2)}\n\n"
+                f"Normalized skills analysis:\n{json.dumps(norm, indent=2)}\n\n"
+                f"Enriched candidate profile:\n{json.dumps(enriched, indent=2)}"
+            )
+            ats_result = call_gemini(scoring_input, ATS_SCHEMA, ATS_SYSTEM_PROMPT)
+            ats_result["_enriched"] = enriched
+
+            progress.empty()
+            st.session_state["ats_result"] = ats_result
+
+        except Exception as e:
+            progress.empty()
+            st.error(f"Scoring failed: {e}")
 
     if st.session_state.get("ats_result"):
         st.markdown("---")

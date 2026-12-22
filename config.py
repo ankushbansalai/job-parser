@@ -62,69 +62,205 @@ REMOTE_ICON = {
     "Unspecified": "❓",
 }
 
+# ── Call 1: Skills normalization ──────────────────────────────────────────
+
+NORMALIZE_SYSTEM_PROMPT = (
+    "You are a skills taxonomy expert. "
+    "Normalize skill names to their canonical industry-standard forms "
+    "(e.g. 'ReactJS' → 'React', 'k8s' → 'Kubernetes', 'Postgres' → 'PostgreSQL'). "
+    "Identify adjacent/related skills — where a resume skill is a parent, child, or "
+    "sibling of a required job skill (e.g. 'JavaScript' is a parent of 'React'). "
+    "Be generous with adjacency — partial credit is better than missing real matches."
+)
+
+NORMALIZE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "normalized_job_skills": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Required job skills in canonical form",
+        },
+        "normalized_resume_skills": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Resume skills in canonical form",
+        },
+        "adjacent_matches": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "job_skill": {"type": "string"},
+                    "resume_skill": {"type": "string"},
+                    "relationship": {
+                        "type": "string",
+                        "enum": ["parent", "child", "sibling", "related"],
+                    },
+                    "partial_credit": {
+                        "type": "number",
+                        "description": "0.0–1.0 — how much credit to give (1.0 = full)",
+                    },
+                },
+                "required": ["job_skill", "resume_skill", "relationship", "partial_credit"],
+            },
+            "description": "Job skills the candidate doesn't have exactly but has a related skill for",
+        },
+    },
+    "required": ["normalized_job_skills", "normalized_resume_skills", "adjacent_matches"],
+}
+
+# ── Call 2: Resume enrichment ─────────────────────────────────────────────
+
+ENRICH_SYSTEM_PROMPT = (
+    "You are an expert resume parser. "
+    "Extract structured work history with dates. "
+    "For each skill found, identify the most recent role it appeared in and classify recency: "
+    "'current' (last 2 years), 'recent' (2–5 years ago), 'stale' (5+ years ago). "
+    "Also infer skills that are strongly implied by job titles and industries "
+    "even if not explicitly listed."
+)
+
+ENRICH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "current_title": {"type": "string"},
+        "career_level": {
+            "type": "string",
+            "enum": ["Entry", "Mid", "Senior", "Lead", "Principal", "Executive"],
+        },
+        "total_years_experience": {"type": "number"},
+        "work_history": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "company": {"type": "string"},
+                    "start_year": {"type": "integer"},
+                    "end_year": {"type": "integer", "description": "null if current role"},
+                    "skills_used": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["title", "company", "start_year", "skills_used"],
+            },
+        },
+        "skill_recency": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "skill": {"type": "string"},
+                    "last_used_year": {"type": "integer"},
+                    "recency_bucket": {
+                        "type": "string",
+                        "enum": ["current", "recent", "stale"],
+                    },
+                    "evidence": {
+                        "type": "string",
+                        "description": "Specific example from resume demonstrating this skill",
+                    },
+                },
+                "required": ["skill", "last_used_year", "recency_bucket", "evidence"],
+            },
+        },
+        "inferred_skills": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Skills strongly implied by titles/industries but not explicitly listed",
+        },
+    },
+    "required": [
+        "current_title", "career_level", "total_years_experience",
+        "work_history", "skill_recency", "inferred_skills",
+    ],
+}
+
+# ── Call 3: Final ATS scoring ─────────────────────────────────────────────
+
 ATS_SYSTEM_PROMPT = (
-    "You are a senior technical recruiter and career coach. "
-    "Compare the candidate's resume against the job requirements and score the fit. "
-    "Be honest and specific — a 90+ score means the candidate is an exceptional match. "
-    "Base scores on evidence in the resume, not assumptions."
+    "You are a senior technical recruiter using Workday-level ATS scoring. "
+    "Score the candidate using the enriched profile provided — normalized skills, "
+    "recency data, adjacent skill matches, and inferred skills are all pre-computed. "
+    "Weight required skills 3× over nice-to-have. "
+    "Penalize stale skills (5+ years) by 50%. Give partial credit for adjacent matches. "
+    "Score 90+ only for exceptional fits. Be honest — a 60 is a real 60. "
+    "Base every claim on specific evidence from the resume."
 )
 
 ATS_SCHEMA = {
     "type": "object",
     "properties": {
-        "overall_score": {
-            "type": "integer",
-            "description": "Overall fit score 0–100",
-        },
+        "overall_score": {"type": "integer", "description": "Overall fit 0–100"},
         "verdict": {
             "type": "string",
             "enum": ["Strong match", "Good match", "Partial match", "Weak match"],
         },
-        "skills_score": {
-            "type": "integer",
-            "description": "Skills fit score 0–100",
-        },
+        "skills_score": {"type": "integer", "description": "Skills fit 0–100"},
+        "experience_score": {"type": "integer", "description": "Experience fit 0–100"},
+        "seniority_score": {"type": "integer", "description": "Seniority alignment 0–100"},
         "matched_skills": {
             "type": "array",
-            "items": {"type": "string"},
-            "description": "Required skills the candidate clearly has",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "skill": {"type": "string"},
+                    "match_type": {
+                        "type": "string",
+                        "enum": ["exact", "adjacent", "inferred"],
+                    },
+                    "recency": {
+                        "type": "string",
+                        "enum": ["current", "recent", "stale"],
+                    },
+                    "evidence": {"type": "string"},
+                },
+                "required": ["skill", "match_type", "recency", "evidence"],
+            },
         },
         "missing_skills": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Required skills absent from the resume",
+            "description": "Required skills with no match — exact, adjacent, or inferred",
         },
-        "experience_score": {
-            "type": "integer",
-            "description": "Experience level fit score 0–100",
+        "stale_skills": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Skills the candidate has but only from 5+ years ago",
         },
-        "experience_summary": {
+        "seniority_analysis": {
             "type": "string",
-            "description": "One sentence on how well experience level matches",
+            "description": "How candidate's current level compares to the job's required level",
         },
+        "experience_summary": {"type": "string"},
         "keyword_gaps": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Important keywords from the job not present in the resume",
+            "description": "High-frequency JD keywords missing from the resume — add these",
         },
         "strengths": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "2–4 specific reasons the candidate is a strong fit",
+            "description": "3–5 specific evidence-backed strengths",
         },
         "gaps": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "2–4 specific gaps or weaknesses relative to this role",
+            "description": "3–5 specific evidence-backed gaps",
+        },
+        "cover_letter_hints": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "2–3 specific things to lead with in the cover letter",
         },
         "recommendation": {
             "type": "string",
-            "description": "2–3 sentence actionable advice: apply, tailor first, or skip — and what to highlight",
+            "description": "3-sentence verdict: apply/tailor/skip, what to highlight, what to address",
         },
     },
     "required": [
-        "overall_score", "verdict", "skills_score", "matched_skills",
-        "missing_skills", "experience_score", "experience_summary",
-        "keyword_gaps", "strengths", "gaps", "recommendation",
+        "overall_score", "verdict", "skills_score", "experience_score",
+        "seniority_score", "matched_skills", "missing_skills", "stale_skills",
+        "seniority_analysis", "experience_summary", "keyword_gaps",
+        "strengths", "gaps", "cover_letter_hints", "recommendation",
     ],
 }
