@@ -7,7 +7,7 @@ import os
 import time
 import pytest
 from google import genai
-from google.api_core.exceptions import ServerError
+from google.genai.errors import ServerError
 
 from config import MODEL, SYSTEM_PROMPT, JOB_SCHEMA
 

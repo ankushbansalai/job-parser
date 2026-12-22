@@ -1,4 +1,5 @@
 import json
+import requests
 import streamlit as st
 from google import genai
 
@@ -9,7 +10,7 @@ from config import (
 
 st.set_page_config(page_title="Job Parser", page_icon="🔍")
 st.title("🔍 Job Posting Parser")
-st.caption("Paste any job posting — get clean, structured data back instantly.")
+st.caption("Paste a job posting or drop a URL — get clean, structured data back instantly.")
 
 with st.sidebar:
     st.header("Configuration")
@@ -22,26 +23,22 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-posting = st.text_area(
-    "Job posting",
-    height=280,
-    placeholder="Paste the full job description here...",
-)
 
-if st.button("Parse", type="primary", disabled=not posting.strip()):
-    with st.spinner("Extracting structured data..."):
-        result = client.models.generate_content(
-            model=MODEL,
-            contents=f"Job posting:\n\n{posting.strip()}",
-            config={
-                "system_instruction": SYSTEM_PROMPT,
-                "response_mime_type": "application/json",
-                "response_schema": JOB_SCHEMA,
-            },
-        )
-        data = json.loads(result.text)
+def fetch_from_url(url: str) -> str:
+    """Fetch page content via Jina Reader — handles JS-rendered pages."""
+    resp = requests.get(
+        f"https://r.jina.ai/{url}",
+        headers={"Accept": "text/plain"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return resp.text
 
-    # Header row
+
+def render_results(data: dict, source_url: str | None = None):
+    if source_url:
+        st.caption(f"Fetched from: {source_url}")
+
     col1, col2, col3 = st.columns([3, 1, 1])
     with col1:
         st.subheader(data["role"])
@@ -81,3 +78,60 @@ if st.button("Parse", type="primary", disabled=not posting.strip()):
         file_name="job.json",
         mime="application/json",
     )
+
+
+# --- Input mode ---
+mode = st.radio("Input mode", ["Paste text", "Enter URL"], horizontal=True)
+
+if mode == "Paste text":
+    posting = st.text_area(
+        "Job posting",
+        height=280,
+        placeholder="Paste the full job description here...",
+    )
+    ready = bool(posting.strip())
+
+    if st.button("Parse", type="primary", disabled=not ready):
+        with st.spinner("Extracting structured data..."):
+            result = client.models.generate_content(
+                model=MODEL,
+                contents=f"Job posting:\n\n{posting.strip()}",
+                config={
+                    "system_instruction": SYSTEM_PROMPT,
+                    "response_mime_type": "application/json",
+                    "response_schema": JOB_SCHEMA,
+                },
+            )
+            data = json.loads(result.text)
+        render_results(data)
+
+else:
+    url = st.text_input(
+        "Job posting URL",
+        placeholder="https://jobs.lever.co/company/job-id",
+    )
+    ready = bool(url.strip())
+
+    if st.button("Fetch & Parse", type="primary", disabled=not ready):
+        with st.spinner("Fetching page..."):
+            try:
+                page_text = fetch_from_url(url.strip())
+            except requests.exceptions.HTTPError as e:
+                st.error(f"Could not fetch the page ({e}). Try pasting the text directly.")
+                st.stop()
+            except requests.exceptions.RequestException as e:
+                st.error(f"Network error: {e}")
+                st.stop()
+
+        with st.spinner("Extracting structured data..."):
+            result = client.models.generate_content(
+                model=MODEL,
+                contents=f"Job posting:\n\n{page_text}",
+                config={
+                    "system_instruction": SYSTEM_PROMPT,
+                    "response_mime_type": "application/json",
+                    "response_schema": JOB_SCHEMA,
+                },
+            )
+            data = json.loads(result.text)
+        render_results(data, source_url=url.strip())
